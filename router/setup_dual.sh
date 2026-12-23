@@ -58,6 +58,7 @@ uci set network.wwan.proto='pppoe'
 uci set network.wwan.device="$STA_IFACE"
 uci set network.wwan.username="$PPPOE_USERNAME"
 uci set network.wwan.password="$PPPOE_PASSWORD"
+# IPv6 默认关闭；如需无线 IPv6 故障切换，再执行 setup_ipv6_failover.sh（会把此项改为 1）
 uci set network.wwan.ipv6='0'
 uci set network.wwan.metric="$WWAN_METRIC"
 uci set network.wwan.defaultroute='1'

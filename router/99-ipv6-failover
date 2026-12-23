@@ -1,0 +1,30 @@
+#!/bin/sh
+# ============================================================
+# 99-ipv6-failover — 安装到 /etc/hotplug.d/iface/
+# 作用：有线 wan 通断时，自动切换无线 wwan 的 IPv6 前缀委派（PD）
+#
+#   有线在线 -> reqprefix=no   ：wwan 只取地址，不下发前缀（避免双前缀冲突）
+#   有线掉线 -> reqprefix=auto ：wwan 申请前缀并下发给下游，保证 IPv6 不断
+#
+# 只重启 wwan_6（DHCPv6 客户端），不影响 PPPoE 会话，IPv4 不中断。
+# ============================================================
+[ "$INTERFACE" = "wan" ] || exit 0
+
+cur=$(uci -q get network.wwan_6.reqprefix)
+
+case "$ACTION" in
+	ifdown)
+		[ "$cur" = "auto" ] && exit 0
+		uci set network.wwan_6.reqprefix='auto'
+		uci commit network
+		ifup wwan_6
+		logger -t ipv6-failover "wan down: wwan IPv6 PD ENABLED"
+		;;
+	ifup)
+		[ "$cur" = "no" ] && exit 0
+		uci set network.wwan_6.reqprefix='no'
+		uci commit network
+		ifup wwan_6
+		logger -t ipv6-failover "wan up: wwan IPv6 PD DISABLED"
+		;;
+esac

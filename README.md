@@ -22,13 +22,15 @@
 ## 文件清单
 
 ```
-├── .env                 # 真实配置（含密码）
-├── .env.example         # 配置模板（键值说明）
-├── .gitignore           # 已排除 .env
-├── deploy.py            # Windows 一键部署 + 验证
+├── .env                        # 真实配置（含密码）
+├── .env.example                # 配置模板（键值说明）
+├── .gitignore                  # 已排除 .env
+├── deploy.py                   # Windows 一键部署 + 验证
 └── router/
-    ├── setup_dual.sh    # 路由器端：双 WAN 配置（幂等，可重复执行）
-    └── single_wan.sh    # 路由器端：回滚为有线单拨
+    ├── setup_dual.sh           # 路由器端：双 WAN 配置（幂等，可重复执行）
+    ├── setup_ipv6_failover.sh  # 路由器端：IPv6 故障切换（幂等）
+    ├── 99-ipv6-failover        # 热插拔脚本，安装到 /etc/hotplug.d/iface/
+    └── single_wan.sh           # 路由器端：回滚为有线单拨
 ```
 
 ## 快速复现
@@ -60,7 +62,8 @@ PPPoE 不绑物理口，直接绑 STA 逻辑接口 `phy1-sta0`：
 
 - `proto pppoe` + `device phy1-sta0` + 账号密码
 - `metric 30`（有线 wan 为 10，**两路默认路由跃点数必须不同**，MWAN3 硬性要求）
-- `ipv6 0`：避免自动生成 `wwan_6` 之类的动态伴生接口残留
+- `ipv6`：由 `setup_dual.sh` 置 `0`（基础双拨不需要无线 IPv6）；
+  执行 `setup_ipv6_failover.sh` 后会改为 `1` 并启用故障切换（见下文 IPv6 章节）
 - `peerdns 0`：DNS 统一走有线 wan，避免双 DNS 源
 - `keepalive "10 6"`：PPP LCP 每 10 秒探测，6 次失败判死 → 自动重拨
 
@@ -84,6 +87,54 @@ PPPoE 不绑物理口，直接绑 STA 逻辑接口 `phy1-sta0`：
 - 成员 `wan_m1_w3`、`wwan_m1_w3`：metric 均为 1（主备同层），weight 各 10 → 50/50
 - 策略 `balanced` 引用两个成员，默认规则 `default_rule` 指向该策略
 - 注意清理策略里引用已不存在接口的历史成员，否则分流异常
+
+## IPv6 故障切换（有线掉线时无线接管）
+
+双 WAN 下 IPv6 不能简单叠加：两条线路各自获得不同前缀，源地址前缀与出口不一致会被运营商丢弃。
+本方案采用**按需切换**：平时 IPv6 只走有线，有线掉线时无线自动接管前缀下发。
+
+### 配置内容
+
+| 项目 | 值 | 作用 |
+|---|---|---|
+| `network.wwan.ipv6` | `1` | 开启 IPv6CP，无线拨号具备 IPv6 能力 |
+| `network.wwan_6` | dhcpv6 / `@wwan` | 独立 DHCPv6 客户端，`reqaddress try` |
+| `wwan_6.reqprefix` | 动态 `no` / `auto` | 有线在线不下发前缀，掉线才申请 |
+| `/etc/hotplug.d/iface/99-ipv6-failover` | 热插拔脚本 | 监听 wan 通断，自动切换 reqprefix |
+| `dhcp.lan.ra_default` | `2` | 强制 RA 下发默认网关 |
+| `mwan3.https/default_rule.family` | `ipv4` | mwan3 不再介入 IPv6 |
+| `turboacc.dns_caching` | `0` | TurboACC DNS 缓存会过滤 AAAA，关闭后 IPv6 可用 |
+
+### 三个易踩的坑（都已在本脚本中处理）
+
+1. **mwan3 会丢弃 IPv6**：IPv6 策略若无可用成员，mwan3 把流量标记为
+   `unreachable` 直接丢包。把规则 `family` 限定为 `ipv4` 即可让 IPv6 走常规路由。
+2. **odhcpd 不下发默认路由**：只在存在 `default from <prefix>` 这类源限定路由时，
+   odhcpd 认为"没有默认路由"，把 RA 存活时间设为 0，下游拿到地址却无法上网。
+   设 `ra_default=2` 修复。
+3. **TurboACC DNS 缓存过滤 AAAA**：`dnscache`（127.0.0.1:5333）会把 AAAA 记录清空，
+   表现为"IPv6 能 ping 通但浏览器用不上"。关闭 DNS 缓存后恢复。
+
+### 工作流程
+
+```
+有线在线   wwan_6 reqprefix=no    -> 只取地址，LAN 仅保留有线前缀（无双前缀冲突）
+有线掉线   reqprefix=auto         -> 无线申请前缀，下发给 LAN，IPv6 不断
+有线恢复   reqprefix=no           -> 无线前缀回收，避免设备保留失效地址
+```
+
+只重启 `wwan_6`（DHCPv6 客户端），**不影响 PPPoE 会话，IPv4 不中断**。
+
+### 验证
+
+```sh
+ip -6 addr show pppoe-wwan                          # 应有 240e 开头的全局地址
+ubus call network.interface.wwan_6 status | grep -A6 ipv6-prefix   # 有线掉线时应有前缀
+ip -6 addr show br-lan | grep inet6                 # LAN 前缀（旧前缀会标记 deprecated）
+nslookup -type=AAAA www.taobao.com 127.0.0.1        # 应能解析出 240e 地址
+```
+
+客户端侧：`ping -6 2400:3200::1` 应通；`curl -6 https://www.taobao.com` 应返回 200。
 
 ## 验证命令（路由器 SSH 上执行）
 
@@ -113,7 +164,10 @@ sh router/single_wan.sh        # 上传后在路由器上执行
 | WiFi 已连但 PPPoE 拨不上 | 看 `logread \| grep ppp`；多为账号密码错或运营商限制并发数 |
 | mwan3 提示未设置跃点数 | 两路接口的 `metric` 必须显式配置且互不相同（本脚本已处理） |
 | 单线程下载没加速 | 正常。负载均衡按连接分流，单连接只走一路；多线程/多设备才能叠加 |
-| 接口页出现删不掉的 `_6` 接口 | netifd 动态接口残留，`/etc/init.d/network restart` 即消失（本方案 wwan 已禁 IPv6，不会再产生） |
+| 接口页出现删不掉的 `_6` 接口 | netifd 动态接口残留，`/etc/init.d/network restart` 即消失 |
+| IPv6 能 ping 通但浏览器不用 | TurboACC DNS 缓存过滤了 AAAA，设 `dns_caching=0` |
+| IPv6 有地址但无法上网 | odhcpd 未下发默认路由，检查 `dhcp.lan.ra_default=2`；再查 mwan3 规则是否限定 ipv4 |
+| 有线掉线后 IPv6 断 | 看 `logread \| grep ipv6-failover`，确认脚本已触发且 `reqprefix=auto` |
 
 ## 提醒
 

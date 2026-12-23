@@ -22,7 +22,6 @@ except ImportError:
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 ENV_PATH = os.path.join(BASE, ".env")
-SETUP_SH = os.path.join(BASE, "router", "setup_dual.sh")
 
 REQUIRED_KEYS = [
     "ROUTER_HOST", "ROUTER_USER", "ROUTER_PASSWORD",
@@ -31,6 +30,11 @@ REQUIRED_KEYS = [
     "RADIO_5G", "STA_IFACE",
     "WAN_METRIC", "WWAN_METRIC", "WAN_WEIGHT", "WWAN_WEIGHT",
     "PPPOE_KEEPALIVE",
+]
+
+OPTIONAL_KEYS = [
+    "UPSTREAM_KEY", "ROUTER_PORT", "WAN_DEVICE",
+    "IPV6_FAILOVER", "LAN_RA_DEFAULT", "DISABLE_TURBOACC_DNS",
 ]
 
 
@@ -58,7 +62,7 @@ def check_env(env):
 def to_shell_env(env):
     # 值统一双引号包裹，保证含空格的值（如 PPPOE_KEEPALIVE="10 6"）可安全 source
     lines = []
-    for k in REQUIRED_KEYS + ["UPSTREAM_KEY", "ROUTER_PORT", "WAN_DEVICE"]:
+    for k in REQUIRED_KEYS + OPTIONAL_KEYS:
         if k in env:
             v = env[k].replace('"', '\\"')
             lines.append(f'{k}="{v}"')
@@ -98,13 +102,15 @@ def main():
     sftp = c.open_sftp()
     with sftp.file("/tmp/dial.env", "w") as f:
         f.write(to_shell_env(env))
-    with open(SETUP_SH, encoding="utf-8") as f:
-        content = f.read().replace("\r\n", "\n")  # 强制 LF，避免 Windows 换行符问题
-    with sftp.file("/tmp/setup_dual.sh", "w") as f:
-        f.write(content)
+    for name in ("setup_dual.sh", "setup_ipv6_failover.sh", "99-ipv6-failover"):
+        with open(os.path.join(BASE, "router", name), encoding="utf-8") as f:
+            content = f.read().replace("\r\n", "\n")  # 强制 LF，避免 Windows 换行符问题
+        with sftp.file("/tmp/" + name, "w") as f:
+            f.write(content)
     sftp.close()
 
-    run(c, "sh /tmp/setup_dual.sh", timeout=90)
+    run(c, "cd /tmp && sh setup_dual.sh", timeout=90)
+    run(c, "cd /tmp && sh setup_ipv6_failover.sh", timeout=120)
 
     print("\n>>> wifi reload（WiFi 将短暂断开，等待 45 秒让 STA 关联并自动拨号）")
     run(c, "wifi reload", timeout=15)
@@ -119,10 +125,14 @@ def main():
     run(c, "mwan3 status | head -12")
     run(c, "curl --interface pppoe-wan -s -m 15 https://myip.ipip.net; echo")
     run(c, "curl --interface pppoe-wwan -s -m 15 https://myip.ipip.net; echo")
-    run(c, "rm -f /tmp/setup_dual.sh /tmp/dial.env")
+    run(c, "ip -6 addr show pppoe-wwan | grep 'inet6 2'")
+    run(c, "ubus call network.interface.wwan_6 status | grep -A6 ipv6-prefix")
+    run(c, "nslookup -type=AAAA www.taobao.com 127.0.0.1 2>&1 | grep -c 240e")
+    run(c, "rm -f /tmp/setup_dual.sh /tmp/setup_ipv6_failover.sh /tmp/99-ipv6-failover /tmp/dial.env")
     c.close()
 
     print("\n部署完成。若两路均 online 且出口 IP 不同，说明双拨 + 负载均衡已生效。")
+    print("IPv6 检查：pppoe-wwan 有 240e 地址、wwan_6 有下发前缀、AAAA 解析数 > 0。")
 
 
 if __name__ == "__main__":
