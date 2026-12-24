@@ -188,6 +188,7 @@ sh router/single_wan.sh        # 上传后在路由器上执行
 | WiFi 已连但 PPPoE 拨不上 | 看 `logread \| grep ppp`；多为账号密码错或运营商限制并发数 |
 | mwan3 提示未设置跃点数 | 两路接口的 `metric` 必须显式配置且互不相同（本脚本已处理） |
 | 单线程下载没加速 | 正常。负载均衡按连接分流，单连接只走一路；多线程/多设备才能叠加 |
+| 有线突然拨不上（PADO 超时、RX 为 0） | **先重启路由器**。本机型 eth1 MAC 每次重启随机生成，曾出现只发不收的坏状态；排查顺序：重启路由器 → 重启光猫 → 换线。可在 `network.wan.macaddr` 固定 MAC 消除随机性 |
 | 5G AP 显示"已禁用" | 同射频有 STA 时用了 `channel=auto`（ACS 无法扫描），固定为 STA 所在信道，见上文 |
 | 接口页出现删不掉的 `_6` 接口 | netifd 动态接口残留，`/etc/init.d/network restart` 即消失 |
 | IPv6 能 ping 通但浏览器不用 | TurboACC DNS 缓存过滤了 AAAA，设 `dns_caching=0` |
