@@ -28,7 +28,7 @@
 ├── deploy.py                   # Windows 一键部署 + 验证
 └── router/
     ├── setup_dual.sh           # 路由器端：双 WAN 配置（幂等，可重复执行）
-    ├── setup_ipv6_failover.sh  # 路由器端：IPv6 故障切换（幂等）
+    ├── setup_ipv6_failover.sh  # 路由器端：IPv6 故障切换（幂等，7 步，含移除重复 wan6）
     ├── 99-ipv6-failover        # 热插拔脚本：有线掉线时无线接管 IPv6
     ├── 99-wifi-follow-sta      # 热插拔脚本：AP 信道自动跟随 STA
     └── single_wan.sh           # 路由器端：回滚为有线单拨
@@ -121,6 +121,7 @@ uci commit wireless && wifi reload
 
 | 项目 | 值 | 作用 |
 |---|---|---|
+| `network.wan6` | **删除** | 移除固件自带的重复 DHCPv6 客户端，见下方坑 4 |
 | `network.wwan.ipv6` | `1` | 开启 IPv6CP，无线拨号具备 IPv6 能力 |
 | `network.wwan_6` | dhcpv6 / `@wwan` | 独立 DHCPv6 客户端，`reqaddress try` |
 | `wwan_6.reqprefix` | 动态 `no` / `auto` | 有线在线不下发前缀，掉线才申请 |
@@ -129,7 +130,7 @@ uci commit wireless && wifi reload
 | `mwan3.https/default_rule.family` | `ipv4` | mwan3 不再介入 IPv6 |
 | `turboacc.dns_caching` | `0` | TurboACC DNS 缓存会过滤 AAAA，关闭后 IPv6 可用 |
 
-### 三个易踩的坑（都已在本脚本中处理）
+### 四个易踩的坑（都已在本脚本中处理）
 
 1. **mwan3 会丢弃 IPv6**：IPv6 策略若无可用成员，mwan3 把流量标记为
    `unreachable` 直接丢包。把规则 `family` 限定为 `ipv4` 即可让 IPv6 走常规路由。
@@ -138,6 +139,14 @@ uci commit wireless && wifi reload
    设 `ra_default=2` 修复。
 3. **TurboACC DNS 缓存过滤 AAAA**：`dnscache`（127.0.0.1:5333）会把 AAAA 记录清空，
    表现为"IPv6 能 ping 通但浏览器用不上"。关闭 DNS 缓存后恢复。
+4. **重复 DHCPv6 客户端导致双 PD**：部分定制固件自带 `network.wan6`（eth1 上直接
+   跑 dhcpv6），而 `wan` 的 `ipv6=auto` 又会派生 `wan_6`（pppoe-wan 上跑 dhcpv6）。
+   两者各拿一个 /60 PD 并都下发给 LAN，但**只有 `wan_6` 的 PD 有
+   `default from <prefix>` 源限定路由**，下游选到另一个前缀就是"有地址无路由"：
+   `ipconfig` 里一堆「受到抨击」(deprecated) 地址、`ping -6` 回"无法访问目标网"、
+   IPv6 时通时不通。旧前缀手工 `ip -6 addr del` 只是治标，重拨又会回来。
+   脚本第 1 步删除 `wan6`（并清掉 wan 区域里的失效引用、reload 让 netifd 重建），
+   只保留 `wan_6`；`mwan3`、双路 v4 负载均衡、AP 信道跟随均不受影响。
 
 ### 工作流程
 
@@ -152,9 +161,11 @@ uci commit wireless && wifi reload
 ### 验证
 
 ```sh
+uci -q get network.wan6                             # 应无输出（重复客户端已移除）
 ip -6 addr show pppoe-wwan                          # 应有 240e 开头的全局地址
 ubus call network.interface.wwan_6 status | grep -A6 ipv6-prefix   # 有线掉线时应有前缀
-ip -6 addr show br-lan | grep inet6                 # LAN 前缀（旧前缀会标记 deprecated）
+ip -6 addr show br-lan | grep inet6                 # 应只有一个 preferred /60
+ip -6 route | grep default                           # 应有 default from <该/60> 指向 pppoe-wan
 nslookup -type=AAAA www.taobao.com 127.0.0.1        # 应能解析出 240e 地址
 ```
 
@@ -193,6 +204,7 @@ sh router/single_wan.sh        # 上传后在路由器上执行
 | 接口页出现删不掉的 `_6` 接口 | netifd 动态接口残留，`/etc/init.d/network restart` 即消失 |
 | IPv6 能 ping 通但浏览器不用 | TurboACC DNS 缓存过滤了 AAAA，设 `dns_caching=0` |
 | IPv6 有地址但无法上网 | odhcpd 未下发默认路由，检查 `dhcp.lan.ra_default=2`；再查 mwan3 规则是否限定 ipv4 |
+| LAN 出现多个 /60 前缀、客户端一堆「受到抨击」地址 | 检查是否有重复的 DHCPv6 客户端：`uci -q get network.wan6` 与 `ubus call network.interface.dump`。删 `wan6` 只留 `wan_6`，再 `ip -6 addr del <旧前缀>::1/60 dev br-lan` 清理并重启 odhcpd |
 | 有线掉线后 IPv6 断 | 看 `logread \| grep ipv6-failover`，确认脚本已触发且 `reqprefix=auto` |
 
 ## 提醒

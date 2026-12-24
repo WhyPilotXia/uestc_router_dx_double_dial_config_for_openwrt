@@ -126,13 +126,16 @@ def main():
     run(c, "curl --interface pppoe-wan -s -m 15 https://myip.ipip.net; echo")
     run(c, "curl --interface pppoe-wwan -s -m 15 https://myip.ipip.net; echo")
     run(c, "ip -6 addr show pppoe-wwan | grep 'inet6 2'")
+    # 重复 DHCPv6 客户端 wan6 应已被 setup_ipv6_failover.sh 第 1 步移除
+    run(c, "uci -q get network.wan6 || echo 'wan6 removed (OK)'")
+    run(c, "ip -6 addr show br-lan | grep inet6")
     run(c, "ubus call network.interface.wwan_6 status | grep -A6 ipv6-prefix")
     run(c, "nslookup -type=AAAA www.taobao.com 127.0.0.1 2>&1 | grep -c 240e")
     run(c, "rm -f /tmp/setup_dual.sh /tmp/setup_ipv6_failover.sh /tmp/99-ipv6-failover /tmp/99-wifi-follow-sta /tmp/dial.env")
     c.close()
 
     print("\n部署完成。若两路均 online 且出口 IP 不同，说明双拨 + 负载均衡已生效。")
-    print("IPv6 检查：pppoe-wwan 有 240e 地址、wwan_6 有下发前缀、AAAA 解析数 > 0。")
+    print("IPv6 检查：wan6 已移除、br-lan 仅一个 preferred /60、pppoe-wwan 有 240e 地址、AAAA 解析数 > 0。")
 
 
 if __name__ == "__main__":
