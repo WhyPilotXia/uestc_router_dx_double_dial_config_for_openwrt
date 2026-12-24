@@ -25,11 +25,14 @@
 ├── .env                        # 真实配置（含密码）
 ├── .env.example                # 配置模板（键值说明）
 ├── .gitignore                  # 已排除 .env
-├── deploy.py                   # Windows 一键部署 + 验证
+├── deploy.py                   # Windows 一键部署 + 验证（--lan3v6 启用进阶模式）
 └── router/
     ├── setup_dual.sh           # 路由器端：双 WAN 配置（幂等，可重复执行）
     ├── setup_ipv6_failover.sh  # 路由器端：IPv6 故障切换（幂等，7 步，含移除重复 wan6）
-    ├── 99-ipv6-failover        # 热插拔脚本：有线掉线时无线接管 IPv6
+    ├── 99-ipv6-failover        # 热插拔脚本（基础版）：切换 wwan_6.reqprefix
+    ├── setup_lan3v6.sh         # 路由器端：独立网口分流，双线 IPv6 叠加（可选进阶，9 步）
+    ├── rollback_lan3v6.sh      # 路由器端：撤销进阶模式，回到基础故障切换
+    ├── 99-ipv6-failover-lan3v6 # 热插拔脚本（进阶版）：切换 lan.ip6class
     ├── 99-wifi-follow-sta      # 热插拔脚本：AP 信道自动跟随 STA
     └── single_wan.sh           # 路由器端：回滚为有线单拨
 ```
@@ -41,11 +44,14 @@
 ```bash
 pip install paramiko
 # 编辑 .env，填入路由器 SSH 密码、宽带账号密码、上游 SSID
-python deploy.py
+python deploy.py               # 基础：双拨 + 负载均衡 + IPv6 故障切换
+python deploy.py --lan3v6      # 可选：额外启用独立网口分流，双线 IPv6 叠加
 ```
 
 deploy.py 会自动完成：上传脚本 → 写入全部 UCI 配置 → 重载无线 →
 等待自动拨号 → 输出两路状态与各自出口公网 IP。
+上传优先走 SFTP，部分定制固件的 dropbear 无 SFTP 服务时自动回退到 stdin 写入。
+`--lan3v6` 需要路由器有一个空闲物理网口（默认 `lan3`），详见下方进阶章节。
 
 ## 配置原理（脚本做了什么）
 
@@ -171,6 +177,109 @@ nslookup -type=AAAA www.taobao.com 127.0.0.1        # 应能解析出 240e 地�
 
 客户端侧：`ping -6 2400:3200::1` 应通；`curl -6 https://www.taobao.com` 应返回 200。
 
+## 双线 IPv6 叠加：独立网口分流（可选进阶）
+
+基础方案里 IPv6 是「主备切换」，同一时刻只用一个前缀。若想让两路 IPv6 限速叠加，
+最稳的做法是**按设备/物理口分流**，而不是按连接分流：
+
+```
+                       ┌── pppoe-wan  ── PD 4f30::/60 ──┐
+   wan_6（有线 DHCPv6）──┤                               ├──▶ br-lan（lan1/lan2 + 两个 AP）
+                       │   ip6class=wan_6                │    主 LAN：有线前缀
+                       └──────────────────────────────────┘
+                       ┌── pppoe-wwan ── PD 4570::/60 ──┐
+   wwan_6（无线 DHCPv6）─┤                               ├──▶ lan3 → lan3v6（独立口）
+                       │   ip6class=wwan_6               │    只接服务器：无线前缀
+                       └──────────────────────────────────┘
+```
+
+netifd 会自动生成 `default from <PD>/60 via ... dev pppoe-*` 源限定路由，
+源地址属于哪个前缀就走哪条出口，**无需额外 `ip -6 rule`、无 NAT、无前缀改写**。
+相比 mwan3 + NAT66/NPTv6 的按连接分流，这套方案不会给 P2P 带来双身份、
+DHT/tracker 可见地址漂移、动态 PD 破坏入站等问题。
+
+### 配置内容
+
+| 项目 | 值 | 作用 |
+|---|---|---|
+| `br-lan` device 的 `ports` | 去掉 `lan3` | 把空闲口拆出桥，成为独立 L3 接口 |
+| `network.lan3v6` | static `192.168.11.1/24`，`ip6assign 64`、`ip6hint 0` | 新接口的三层配置 |
+| `network.lan3v6.ip6class` | `wwan_6` | 只接受无线 PD，不下发有线前缀 |
+| `network.lan3v6.ipv6` | `1` | 关键：否则内核 `disable_ipv6=1`，前缀分配无 local-address、odhcpd 不发 RA |
+| `network.lan.ip6class` | `wan_6` | 主 LAN 只接受有线 PD，防止双前缀复发 |
+| `network.wwan_6.reqprefix` | 常开 `auto` | 无线 PD 供新口使用，不能再用 hotplug 关掉 |
+| `dhcp.lan3v6` | 照抄 `dhcp.lan` 的 RA/DHCPv6 参数 | 新口的 DHCPv4、RA、DHCPv6 |
+| `firewall` lan zone | 加入 `lan3v6` | 生成 `-i/-o lan3` 转发规则 |
+| `firewall` rule `Allow-IPv6-Inbound-lan3` | `src=wan` `dest=lan` `family=ipv6` `extra='-o lan3'` | 放行 P2P 入站，见下文 |
+| `/etc/hotplug.d/iface/99-ipv6-failover` | 换成进阶版 | 有线通断时切 `network.lan.ip6class`（`wan_6` ↔ `wwan_6`） |
+
+### 部署
+
+```bash
+python deploy.py --lan3v6
+# 或手工上传后在路由器 /tmp 目录执行：
+sh setup_lan3v6.sh
+```
+
+脚本幂等，会备份到 `/root/lan3v6-backup-<时间戳>`，自动找 `br-lan` 的 device 段
+和 lan zone（不写死匿名 section 名），并依次重启 dnsmasq、network、odhcpd、firewall。
+执行期间 `network reload` 会触发约 10 秒重拨。默认空闲口为 `lan3`，可用
+`LAN3_DEV=... sh setup_lan3v6.sh` 指定其它口。
+
+**与基础模式互斥**：两套热插拔脚本二选一。基础版切 `wwan_6.reqprefix`（no/auto），
+进阶版切 `network.lan.ip6class`。混用会导致无线 PD 被关掉、新口失去前缀。
+
+### 验证
+
+```sh
+ip -6 addr show br-lan | grep inet6          # 应只有有线 PD 的一个 /60
+ip -6 addr show lan3 | grep inet6            # 应有无线 PD 的 ::1/64
+ifstatus lan3v6 | grep -A10 ipv6-prefix-assignment   # local-address 不为空
+grep -h '^dhcp-range=' /var/etc/dnsmasq.conf.cfg*    # 应有两个段（10.x 与 11.x）
+cat /proc/sys/net/ipv6/conf/lan3/disable_ipv6       # 必须为 0
+ip -6 route | grep default                    # 两条 default from 分别指向 wan / wwan
+ip -6 route get 2400:3200::1 from <新口客户端地址>  # 应走 pppoe-wwan
+ip6tables -S zone_wan_forward | grep Allow-IPv6-Inbound-lan3
+cat /tmp/dhcp.leases                          # 新口设备拿到 192.168.11.x
+```
+
+客户端应拿到 `192.168.11.x`、无线 PD 前缀下的 DHCPv6 稳定地址（后缀由 DUID 静态
+映射派生，PD 变化后不变）、SLAAC 稳定地址与临时地址，DNS 为 `<无线PD>::1`。
+
+### 为什么入站规则按接口而不是按前缀
+
+IPv6 原生地址没有 NAT，WAN 侧主动入站默认被 `zone_wan_dest_REJECT` 挡掉，
+`demon`/`linkease` 的高端口放行只作用于 `zone_wan_input`（路由器自身），
+miniupnpd 也只监听 `br-lan`，帮不了新口。因此需要显式放行转发。
+
+规则用 `extra='-o lan3'` 按**出接口**匹配，不写死 `dest_ip`：
+重拨导致 PD 变化时规则无需改动，且覆盖 DHCPv6 / SLAAC / 临时地址三种地址形态
+（负掩码 `::159/-64` 只能覆盖 DHCPv6 那一个地址，P2P 客户端若用临时地址就会漏）。
+fw3 的 `rule` 没有 device 选项，`extra` 是唯一能追加 `-o` 的原生方式，
+规则由防火墙自己重建，**重启不会丢失**；不要写进 `/etc/firewall.user`，
+那份 include 在 fw3 建链之前执行，`ip6tables -I` 会因链不存在而失败。
+未指定 `proto` 时 fw3 生成 tcp + udp 两条，ICMPv6 有既有放行。
+
+### 已知副作用与注意
+
+- 进阶版 hotplug 在 wan 通断时执行 `ifup lan`，会短暂影响主 LAN 的 IPv4；
+  基础版只重启 `wwan_6`，不碰 LAN。
+- 若下游设备有双网卡（同时接主 LAN 和新口），**P2P 客户端必须显式绑定新口的
+  IPv6 地址**，否则操作系统源地址选择可能挑中主 LAN 地址而走有线出口，叠加失效。
+- 所有配置均在 `/etc/config/*` 落盘，运行时状态（sysctl、`dhcp-range`、
+  ip6tables 规则、源限定路由、odhcpd 租约）由服务启动/reload 时自动重建，
+  `uci changes` 应为空；整机重启后 `disable_ipv6` 由 `network.lan3v6.ipv6=1` 维持为 0。
+- 若日后该口接入其它设备，可给规则加 `option dest_ip '::159/-64'` 收紧到单地址，
+  代价是漏掉 SLAAC / 临时地址。
+
+### 回退
+
+```sh
+sh rollback_lan3v6.sh     # 恢复基础版热插拔、reqprefix 按需开关、lan3 加回桥
+```
+
+会删除 `network.lan3v6`、`dhcp.lan3v6`、入站放行规则，并重启相关服务。
+
 ## 验证命令（路由器 SSH 上执行）
 
 ```sh
@@ -206,6 +315,10 @@ sh router/single_wan.sh        # 上传后在路由器上执行
 | IPv6 有地址但无法上网 | odhcpd 未下发默认路由，检查 `dhcp.lan.ra_default=2`；再查 mwan3 规则是否限定 ipv4 |
 | LAN 出现多个 /60 前缀、客户端一堆「受到抨击」地址 | 检查是否有重复的 DHCPv6 客户端：`uci -q get network.wan6` 与 `ubus call network.interface.dump`。删 `wan6` 只留 `wan_6`，再 `ip -6 addr del <旧前缀>::1/60 dev br-lan` 清理并重启 odhcpd |
 | 有线掉线后 IPv6 断 | 看 `logread \| grep ipv6-failover`，确认脚本已触发且 `reqprefix=auto` |
+| 独立口插线后 v4/v6 都无地址（只有 169.254 和 fe80::） | 两个原因：① 新增 `dhcp.lan3v6` 后没重启 dnsmasq，`/var/etc/dnsmasq.conf.cfg*` 里没有 `192.168.11.x` 段 → `/etc/init.d/dnsmasq restart`；② `cat /proc/sys/net/ipv6/conf/lan3/disable_ipv6` 为 1 → `sysctl -w net.ipv6.conf.lan3.disable_ipv6=0` 且确保 `network.lan3v6.ipv6=1`，再 `ifup lan3v6` + 重启 odhcpd |
+| 进阶模式下无线 PD 被关掉 / 新口没前缀 | 热插拔脚本版本混用了：检查 `/etc/hotplug.d/iface/99-ipv6-failover` 是进阶版（切 `lan.ip6class`）还是基础版（切 `reqprefix`），并确认 `wwan_6.reqprefix=auto` |
+| IPv6 出站正常但 P2P 外部连不进来 | 检查 `ip6tables -S zone_wan_forward \| grep Allow-IPv6-Inbound-lan3`；`firewall.user` 里的自定义规则重启后会丢，必须用 uci rule + `extra='-o lan3'` |
+| 两路 IPv6 能不能按连接叠加 | 可以但代价高：需 mwan3 IPv6 成员 + NAT66/NPTv6 前缀改写或双前缀客户端选源。NAT66 属 NAPT，入站要 DNAT/UPnP/PCP；NPTv6 是无状态 1:1 前缀改写、入站直达但需防火墙放行。两者都会给 P2P 引入双身份与动态 PD 破坏 DHT/tracker 的问题，故本仓库选物理口分流 |
 
 ## 提醒
 

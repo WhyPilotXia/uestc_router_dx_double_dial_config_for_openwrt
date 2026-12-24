@@ -1,0 +1,38 @@
+#!/bin/sh
+# ============================================================
+# 99-ipv6-failover-lan3v6 — 安装为 /etc/hotplug.d/iface/99-ipv6-failover
+# 用于「独立网口分流」进阶模式（配合 setup_lan3v6.sh）
+#
+#   有线在线 -> 主 LAN 的 ip6class = wan_6  （有线 PD）
+#   有线掉线 -> 主 LAN 的 ip6class = wwan_6 （无线 PD）
+#
+# 与基础版 99-ipv6-failover 的区别：
+#   基础版切换 network.wwan_6.reqprefix 的 no/auto；
+#   本模式下 wwan_6 的 PD 常年开启（reqprefix=auto），专供独立口 lan3v6
+#   叠加带宽使用，不能再关掉，因此改为切换「主 LAN 使用哪个 class 的前缀」。
+#
+# 前提：network.lan.ip6class 与 network.lan3v6.ip6class 已由 setup_lan3v6.sh 设置。
+# 注意：ifup lan 会短暂影响主 LAN 的 IPv4（基础版只重启 wwan_6，不碰 LAN）。
+# ============================================================
+[ "$INTERFACE" = "wan" ] || exit 0
+
+cur=$(uci -q get network.lan.ip6class)
+
+case "$ACTION" in
+	ifdown)
+		[ "$cur" = "wwan_6" ] && exit 0
+		uci -q delete network.lan.ip6class
+		uci add_list network.lan.ip6class='wwan_6'
+		uci commit network
+		ifup lan
+		logger -t ipv6-failover "wan down: lan ip6class -> wwan_6"
+		;;
+	ifup)
+		[ "$cur" = "wan_6" ] && exit 0
+		uci -q delete network.lan.ip6class
+		uci add_list network.lan.ip6class='wan_6'
+		uci commit network
+		ifup lan
+		logger -t ipv6-failover "wan up: lan ip6class -> wan_6"
+		;;
+esac
