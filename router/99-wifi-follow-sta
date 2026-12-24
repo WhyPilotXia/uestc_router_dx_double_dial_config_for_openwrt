@@ -1,0 +1,46 @@
+#!/bin/sh
+# ============================================================
+# 99-wifi-follow-sta — 安装到 /etc/hotplug.d/iface/
+# 作用：无线 STA（第二 WAN）上线后，把同一射频的 AP 固定到 STA 所在信道
+#
+# 背景：radio 配置 channel=auto 时走 ACS 自动选信道；若同一射频上已有
+#       STA 连接上游，ACS 无法完成扫描，AP（Master）起不来，
+#       LuCI 显示为"已禁用"。因此必须把信道固定为 STA 实际所在信道。
+#
+# 上游换信道 -> STA 重连 -> 本脚本检测到差异 -> 更新信道并 reload
+# ============================================================
+[ "$INTERFACE" = "wwan" ] || exit 0
+[ "$ACTION" = "ifup" ] || exit 0
+
+# 30 秒内只处理一次，避免 reload 引发的循环
+STAMP=/tmp/.wifi-follow-sta
+if [ -f "$STAMP" ]; then
+	now=$(date +%s)
+	last=$(date -r "$STAMP" +%s 2>/dev/null || echo 0)
+	[ $((now - last)) -lt 30 ] && exit 0
+fi
+
+# 找到 STA 对应的 wifi-iface 段与射频
+STA_SECTION=$(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([^.=]*\)\.network='wwan'$/\1/p" | head -1)
+[ -n "$STA_SECTION" ] || exit 0
+
+RADIO=$(uci -q get wireless.$STA_SECTION.device)
+[ -n "$RADIO" ] || exit 0
+
+# 从 ubus 取实际接口名（如 phy1-sta0）
+STA_IFACE=$(ubus call network.wireless status 2>/dev/null | \
+	jsonfilter -e "@[*].interfaces[@.section=\"$STA_SECTION\"].ifname" 2>/dev/null | head -1)
+[ -n "$STA_IFACE" ] || exit 0
+
+# 读取 STA 当前信道
+CHAN=$(iwinfo "$STA_IFACE" info 2>/dev/null | sed -n 's/.*Channel: \([0-9]\+\).*/\1/p' | head -1)
+[ -n "$CHAN" ] || exit 0
+
+CUR=$(uci -q get wireless.$RADIO.channel)
+[ "$CUR" = "$CHAN" ] && exit 0
+
+touch "$STAMP"
+uci set wireless.$RADIO.channel="$CHAN"
+uci commit wireless
+logger -t wifi-follow-sta "$RADIO channel $CUR -> $CHAN (follow STA $STA_IFACE)"
+( sleep 2; wifi reload ) &

@@ -29,7 +29,8 @@
 └── router/
     ├── setup_dual.sh           # 路由器端：双 WAN 配置（幂等，可重复执行）
     ├── setup_ipv6_failover.sh  # 路由器端：IPv6 故障切换（幂等）
-    ├── 99-ipv6-failover        # 热插拔脚本，安装到 /etc/hotplug.d/iface/
+    ├── 99-ipv6-failover        # 热插拔脚本：有线掉线时无线接管 IPv6
+    ├── 99-wifi-follow-sta      # 热插拔脚本：AP 信道自动跟随 STA
     └── single_wan.sh           # 路由器端：回滚为有线单拨
 ```
 
@@ -87,6 +88,29 @@ PPPoE 不绑物理口，直接绑 STA 逻辑接口 `phy1-sta0`：
 - 成员 `wan_m1_w3`、`wwan_m1_w3`：metric 均为 1（主备同层），weight 各 10 → 50/50
 - 策略 `balanced` 引用两个成员，默认规则 `default_rule` 指向该策略
 - 注意清理策略里引用已不存在接口的历史成员，否则分流异常
+
+## 5G AP 必须跟随 STA 信道（否则 AP 会是"已禁用"）
+
+同一射频上同时存在 AP（Master）和 STA（Client）时，**射频不能配置 `channel=auto`**。
+`auto` 会启用 ACS 自动选信道，而 ACS 需要静默扫描，STA 已连上游时扫描无法完成，
+结果是 AP 起不来——LuCI 无线概况里显示为「已禁用」，`iw dev` 里能看到 `phy1-ap0` 但无信道。
+
+本方案通过热插拔脚本 `99-wifi-follow-sta` 解决：
+
+- wwan（STA）每次上线，读取 STA 实际信道
+- 与射频当前配置不同则写入并 `wifi reload`，让 AP 跟着 STA 走
+- 30 秒防抖，避免 reload 触发循环
+
+手动处理（一次性）：
+
+```sh
+iwinfo phy1-sta0 info | grep Channel     # 看 STA 在哪个信道（如 157）
+uci set wireless.radio1.channel='157'
+uci set wireless.radio1.htmode='HE80'    # 与 STA 的 80MHz 对齐
+uci commit wireless && wifi reload
+```
+
+验证：`iwinfo phy1-ap0 info` 应显示 `Mode: Master  Channel: 157`，且 STA 仍在同一信道。
 
 ## IPv6 故障切换（有线掉线时无线接管）
 
@@ -164,6 +188,7 @@ sh router/single_wan.sh        # 上传后在路由器上执行
 | WiFi 已连但 PPPoE 拨不上 | 看 `logread \| grep ppp`；多为账号密码错或运营商限制并发数 |
 | mwan3 提示未设置跃点数 | 两路接口的 `metric` 必须显式配置且互不相同（本脚本已处理） |
 | 单线程下载没加速 | 正常。负载均衡按连接分流，单连接只走一路；多线程/多设备才能叠加 |
+| 5G AP 显示"已禁用" | 同射频有 STA 时用了 `channel=auto`（ACS 无法扫描），固定为 STA 所在信道，见上文 |
 | 接口页出现删不掉的 `_6` 接口 | netifd 动态接口残留，`/etc/init.d/network restart` 即消失 |
 | IPv6 能 ping 通但浏览器不用 | TurboACC DNS 缓存过滤了 AAAA，设 `dns_caching=0` |
 | IPv6 有地址但无法上网 | odhcpd 未下发默认路由，检查 `dhcp.lan.ra_default=2`；再查 mwan3 规则是否限定 ipv4 |

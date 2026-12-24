@@ -52,6 +52,14 @@ if [ "$UPSTREAM_ENCRYPTION" != "none" ] && [ -n "$UPSTREAM_KEY" ]; then
 fi
 uci commit wireless
 
+# 安装"AP 信道跟随 STA"脚本：同一射频上存在 STA 时，AP 不能使用 channel=auto
+# （ACS 无法扫描，AP 起不来，LuCI 显示"已禁用"），必须固定到 STA 所在信道
+if [ -f "$DIR/99-wifi-follow-sta" ]; then
+    cp "$DIR/99-wifi-follow-sta" /etc/hotplug.d/iface/99-wifi-follow-sta
+    chmod 755 /etc/hotplug.d/iface/99-wifi-follow-sta
+    echo "  已安装 /etc/hotplug.d/iface/99-wifi-follow-sta"
+fi
+
 echo "========== [3/5] wwan 接口：在 STA 接口上跑 PPPoE =========="
 uci set network.wwan='interface'
 uci set network.wwan.proto='pppoe'

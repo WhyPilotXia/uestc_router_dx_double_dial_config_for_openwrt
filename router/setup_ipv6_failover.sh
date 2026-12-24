@@ -38,7 +38,8 @@ uci commit network
 
 echo "========== [3/6] 安装热插拔脚本 =========="
 if [ "$IPV6_FAILOVER" = "1" ]; then
-    install -m 755 "$DIR/99-ipv6-failover" /etc/hotplug.d/iface/99-ipv6-failover
+    cp "$DIR/99-ipv6-failover" /etc/hotplug.d/iface/99-ipv6-failover
+    chmod 755 /etc/hotplug.d/iface/99-ipv6-failover
     echo "  已安装 /etc/hotplug.d/iface/99-ipv6-failover"
 else
     rm -f /etc/hotplug.d/iface/99-ipv6-failover

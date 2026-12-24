@@ -102,7 +102,7 @@ def main():
     sftp = c.open_sftp()
     with sftp.file("/tmp/dial.env", "w") as f:
         f.write(to_shell_env(env))
-    for name in ("setup_dual.sh", "setup_ipv6_failover.sh", "99-ipv6-failover"):
+    for name in ("setup_dual.sh", "setup_ipv6_failover.sh", "99-ipv6-failover", "99-wifi-follow-sta"):
         with open(os.path.join(BASE, "router", name), encoding="utf-8") as f:
             content = f.read().replace("\r\n", "\n")  # 强制 LF，避免 Windows 换行符问题
         with sftp.file("/tmp/" + name, "w") as f:
@@ -128,7 +128,7 @@ def main():
     run(c, "ip -6 addr show pppoe-wwan | grep 'inet6 2'")
     run(c, "ubus call network.interface.wwan_6 status | grep -A6 ipv6-prefix")
     run(c, "nslookup -type=AAAA www.taobao.com 127.0.0.1 2>&1 | grep -c 240e")
-    run(c, "rm -f /tmp/setup_dual.sh /tmp/setup_ipv6_failover.sh /tmp/99-ipv6-failover /tmp/dial.env")
+    run(c, "rm -f /tmp/setup_dual.sh /tmp/setup_ipv6_failover.sh /tmp/99-ipv6-failover /tmp/99-wifi-follow-sta /tmp/dial.env")
     c.close()
 
     print("\n部署完成。若两路均 online 且出口 IP 不同，说明双拨 + 负载均衡已生效。")
